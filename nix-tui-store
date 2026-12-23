@@ -282,9 +282,13 @@ def add_package_to_config(attr: str, config_path: str = DEFAULT_CONFIG) -> Tuple
         item_indent = base + "  "
 
     insert = f"{item_indent}{attr}\n"
-    # If the block ends right before ']' on same line as content, put on new line nicely.
-    # Insert before the closing ']'
-    new_text = text[:end_idx] + insert + text[end_idx:]
+    # If the ']' sits on its own line, insert before that line's leading
+    # whitespace so the closing bracket stays aligned. Otherwise insert
+    # immediately before the ']'.
+    if closing_line.strip() == "":
+        new_text = text[:line_start] + insert + text[line_start:]
+    else:
+        new_text = text[:end_idx] + insert + text[end_idx:]
 
     # Backup then write
     backup_path = config_path + ".nix-tui-store.bak"
