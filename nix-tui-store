@@ -693,6 +693,162 @@ class UI:
         self.queue = [p for p in self.queue if p.attr != attr]
         save_queue(self.queue)
 
+    def menu(self, title: str, items: List[str], subtitle: str = "") -> Optional[int]:
+        """Scrollable selection menu. Returns selected index or None on cancel."""
+        if not items:
+            return None
+        sel = 0
+        offset = 0
+        while True:
+            h, w = self.stdscr.getmaxyx()
+            sub_lines = textwrap.wrap(subtitle, max(10, w - 8))[:2] if subtitle else []
+            max_items = max(1, h - 5 - len(sub_lines))
+            if sel < offset:
+                offset = sel
+            if sel >= offset + max_items:
+                offset = sel - max_items + 1
+            self.stdscr.erase()
+            self.safe_add(0, 0, f" {title} ".ljust(max(0, w - 1)), self.color(1) | curses.A_BOLD)
+            row = 1
+            for sl in sub_lines:
+                self.safe_add(row, 2, sl, self.color(6))
+                row += 1
+            for i in range(max_items):
+                idx = offset + i
+                if idx >= len(items):
+                    break
+                if idx == sel:
+                    self.safe_add(row + i, 0, "> " + items[idx][: max(0, w - 4)], self.color(2) | curses.A_BOLD)
+                else:
+                    self.safe_add(row + i, 0, "  " + items[idx][: max(0, w - 4)])
+            footer = "Up/Down select, Enter confirm, Esc/q back"
+            if len(items) > max_items:
+                footer += f"  [{sel+1}/{len(items)}]"
+            self.safe_add(h - 1, 0, footer[: max(0, w - 2)], self.color(6))
+            self.stdscr.refresh()
+            ch = self.stdscr.get_wch()
+            if ch in (curses.KEY_UP, "k"):
+                sel = (sel - 1) % len(items)
+            elif ch in (curses.KEY_DOWN, "j"):
+                sel = (sel + 1) % len(items)
+            elif ch == curses.KEY_PPAGE:
+                sel = max(0, sel - max_items)
+            elif ch == curses.KEY_NPAGE:
+                sel = min(len(items) - 1, sel + max_items)
+            elif ch in ("\n", "\r", curses.KEY_ENTER):
+                return sel
+            elif ch in ("\x1b", "q", "Q"):
+                return None
+
+    def run_external(self, cmd: List[str], title: str = "Running command") -> int:
+        """Suspend curses and run a command interactively. Returns exit code."""
+        try:
+            curses.def_prog_mode()
+            curses.endwin()
+        except curses.error:
+            pass
+        try:
+            print(f"\n== {title} ==")
+            print("$ " + " ".join(cmd))
+            print()
+            rc = subprocess.call(cmd)
+            print()
+            if rc == 0:
+                print(f"[{APP_NAME}] Command finished successfully (exit {rc}).")
+            else:
+                print(f"[{APP_NAME}] Command exited with code {rc}.")
+        except FileNotFoundError:
+            print(f"[{APP_NAME}] Command not found: {cmd[0]}")
+            rc = 127
+        except KeyboardInterrupt:
+            print(f"\n[{APP_NAME}] Interrupted.")
+            rc = 130
+        except Exception as e:
+            print(f"[{APP_NAME}] Error: {e}")
+            rc = 1
+        try:
+            input("\nPress Enter to return to nix-tui-store...")
+        except (EOFError, KeyboardInterrupt):
+            pass
+        try:
+            curses.reset_prog_mode()
+            curses.curs_set(1)
+            self.stdscr.keypad(True)
+            self.stdscr.refresh()
+        except curses.error:
+            pass
+        return rc
+
+    def show_package(self, pkg: Package):
+        while True:
+            h, w = self.stdscr.getmaxyx()
+            self.stdscr.erase()
+            title = f" {APP_NAME} - package details "
+            self.safe_add(0, 0, title.ljust(max(0, w - 1)), self.color(1) | curses.A_BOLD)
+            queued = self.in_queue(pkg.attr)
+            lines = [
+                f"Attribute:   {pkg.attr}",
+                f"Full attr:   {pkg.full_attr}",
+                f"Name:        {pkg.pname}",
+                f"Version:     {pkg.version or '(unknown)'}",
+                f"In queue:    {'yes' if queued else 'no'}",
+                "",
+                "Description:",
+            ]
+            desc_lines = textwrap.wrap(pkg.description or "(no description)", max(20, w - 4)) or ["(no description)"]
+            lines.extend(desc_lines)
+            lines.append("")
+            lines.append("Actions:")
+            lines.append("  [a] Add/remove from download/install list (queue)")
+            lines.append("  [t] Try it out (nix-shell -p <package>)")
+            lines.append("  [f] Try with flakes (nix shell nixpkgs#<package>)")
+            lines.append("  [i] Install for current user (nix-env -iA <package>)")
+            lines.append("  [p] Install with flakes profile (nix profile install nixpkgs#<package>)")
+            if is_root():
+                lines.append("  [h] Install via Home Manager (add to home.packages in home.nix)")
+                lines.append("  [s] Install system-wide (add to environment.systemPackages)")
+                lines.append("  [S] Install system-wide + run nixos-rebuild switch")
+            else:
+                lines.append("  [h] Install via Home Manager (LOCKED - run script with sudo)")
+                lines.append("  [s] Install system-wide (LOCKED - run script with sudo)")
+            lines.append("  [b] Back")
+
+            for i, line in enumerate(lines[: max(0, h - 2)]):
+                attr = 0
+                if line.startswith("Attribute:") or line.startswith("Name:") or line.startswith("Full attr:") or line.startswith("In queue:"):
+                    attr = curses.A_BOLD
+                if "LOCKED" in line:
+                    attr = self.color(5)
+                if line.startswith("  ["):
+                    attr = self.color(3)
+                if line.startswith("Description:") or line.startswith("Actions:"):
+                    attr = self.color(6) | curses.A_BOLD
+                self.safe_add(1 + i, 0, line, attr)
+
+            self.safe_add(h - 1, 0, "a queue | t/f try | i/p install | h HM | s/S system | b back", self.color(6))
+            self.stdscr.refresh()
+            ch = self.stdscr.get_wch()
+
+            if ch in ("b", "q", "Q", "\x1b"):
+                return
+            elif ch in ("a", "A", " "):
+                now = self.toggle_queue(pkg)
+                self.status = f"{'Added to' if now else 'Removed from'} queue: {pkg.attr}"
+            elif ch in ("t", "T"):
+                self.do_try(pkg)
+            elif ch in ("f", "F"):
+                self.do_try_flake(pkg)
+            elif ch in ("i", "I"):
+                self.do_user_install(pkg)
+            elif ch in ("p", "P"):
+                self.do_flake_profile_install(pkg)
+            elif ch in ("h", "H"):
+                self.do_home_manager_install(pkg)
+            elif ch == "s":
+                self.do_system_install(pkg, rebuild=False)
+            elif ch == "S":
+                self.do_system_install(pkg, rebuild=True)
+
     def show_queue(self):
         """Show queued packages and allow selecting/removing/installing."""
         sel = 0
