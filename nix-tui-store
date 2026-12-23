@@ -1,0 +1,809 @@
+#!/usr/bin/env python3
+"""
+nix-tui-store - a small TUI for browsing and installing Nix packages.
+
+Features:
+- Search packages from the current nixpkgs (flake/NIX_PATH) using `nix search`.
+- View package description and metadata.
+- Try a package in a temporary shell: nix-shell -p <package>
+- Install for current user: nix-env -iA <attr> (or nix profile fallback)
+- Install system-wide by adding to environment.systemPackages in configuration.nix
+  (only available when run as root/sudo).
+
+No external Python dependencies; uses curses from the standard library.
+"""
+
+from __future__ import annotations
+
+import curses
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import textwrap
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+APP_NAME = "nix-tui-store"
+DEFAULT_CONFIG = "/etc/nixos/configuration.nix"
+
+
+@dataclass
+class Package:
+    attr: str          # attribute path as shown (e.g. hello or python3Packages.foo)
+    full_attr: str     # full flake attr key (e.g. legacyPackages.x86_64-linux.hello)
+    pname: str
+    version: str
+    description: str
+
+
+def run_cmd(cmd: List[str], timeout: int = 120) -> Tuple[int, str, str]:
+    try:
+        p = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", f"Command timed out after {timeout}s: {' '.join(cmd)}"
+    except FileNotFoundError:
+        return 127, "", f"Command not found: {cmd[0]}"
+    except Exception as e:
+        return 1, "", str(e)
+
+
+def get_system() -> str:
+    rc, out, _ = run_cmd(["nix", "eval", "--impure", "--raw", "--expr", "builtins.currentSystem"], timeout=30)
+    if rc == 0 and out.strip():
+        return out.strip()
+    # fallback
+    rc, out, _ = run_cmd(["uname", "-m"], timeout=5)
+    arch = out.strip() or "x86_64"
+    return f"{arch}-linux"
+
+
+def nix_search(query: str, limit: int = 200) -> Tuple[List[Package], Optional[str]]:
+    """Search nixpkgs using `nix search`. Returns (packages, error)."""
+    query = query.strip()
+    if not query:
+        return [], "Empty search query."
+    # Use nix search nixpkgs --json <query>
+    # The query is a regex in nix search; escape for a literal-ish search unless user gave regex.
+    # We'll treat it as a plain term and also pass as regex safely.
+    cmd = ["nix", "search", "nixpkgs", "--json", query]
+    rc, out, err = run_cmd(cmd, timeout=120)
+    if rc != 0:
+        # Sometimes nix search returns nonzero on no results in some versions; handle gracefully.
+        if out.strip().startswith("{") and out.strip().endswith("}"):
+            pass
+        else:
+            msg = err.strip() or out.strip() or f"nix search failed (exit {rc})"
+            # trim noisy warnings
+            lines = [l for l in msg.splitlines() if not l.startswith("warning:")]
+            return [], "\n".join(lines[-20:]) if lines else msg
+    try:
+        data = json.loads(out) if out.strip() else {}
+    except json.JSONDecodeError as e:
+        return [], f"Failed to parse nix search output: {e}"
+
+    system = get_system()
+    prefix = f"legacyPackages.{system}."
+    pkgs: List[Package] = []
+    for key, meta in data.items():
+        attr = key[len(prefix):] if key.startswith(prefix) else key
+        # if it starts with legacyPackages.<other-system>, skip
+        if key.startswith("legacyPackages.") and not key.startswith(prefix):
+            continue
+        pkgs.append(Package(
+            attr=attr,
+            full_attr=key,
+            pname=meta.get("pname") or attr.rsplit(".", 1)[-1],
+            version=meta.get("version") or "",
+            description=meta.get("description") or "(no description)",
+        ))
+    # sort: exact pname/attr matches first, then shorter attrs, then alphabetical
+    qlower = query.lower()
+    def sort_key(p: Package):
+        name = p.attr.rsplit(".", 1)[-1].lower()
+        exact = 0 if (name == qlower or p.pname.lower() == qlower) else 1
+        starts = 0 if (name.startswith(qlower) or p.pname.lower().startswith(qlower)) else 1
+        return (exact, starts, len(p.attr), p.attr.lower())
+    pkgs.sort(key=sort_key)
+    if len(pkgs) > limit:
+        pkgs = pkgs[:limit]
+    return pkgs, None
+
+
+def nix_env_install_cmd(attr: str) -> List[str]:
+    # User-requested form: nix-env -iA <package>
+    # If attr already contains a channel prefix, use as-is.
+    if attr.startswith("nixos.") or attr.startswith("nixpkgs."):
+        return ["nix-env", "-iA", attr]
+    # Default to nixpkgs.<attr> (common for flake/channels setups).
+    return ["nix-env", "-iA", f"nixpkgs.{attr}"]
+
+
+def nix_profile_install_cmd(attr: str) -> List[str]:
+    # Modern fallback for users on `nix profile`-style profiles.
+    return ["nix", "profile", "install", f"nixpkgs#{attr}"]
+
+
+def nix_shell_cmd(attr: str) -> List[str]:
+    # User-requested form: nix-shell -p <package>
+    return ["nix-shell", "-p", attr]
+
+
+def is_root() -> bool:
+    return os.geteuid() == 0
+
+
+def find_system_packages_block(text: str) -> Optional[Tuple[int, int, str]]:
+    """
+    Find the environment.systemPackages = [ ... ]; block.
+    Returns (start_index, end_index, indent) for the list contents insertion point,
+    or None if not found.
+    We look for the closing '];' of that assignment.
+    """
+    # Match environment.systemPackages = ... [ ... ];
+    # Handle "with pkgs; [" form.
+    m = re.search(r'(environment\.systemPackages\s*=\s*(?:with\s+pkgs;\s*)?\[)', text)
+    if not m:
+        return None
+    # Find matching closing ];
+    i = m.end()
+    depth = 1
+    in_str = False
+    str_char = ''
+    in_comment = False
+    in_block_comment = False
+    while i < len(text):
+        ch = text[i]
+        nxt = text[i:i+2]
+        if in_block_comment:
+            if nxt == '*/':
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_comment:
+            if ch == '\n':
+                in_comment = False
+            i += 1
+            continue
+        if in_str:
+            if ch == '\\':
+                i += 2
+                continue
+            if ch == str_char:
+                in_str = False
+            i += 1
+            continue
+        if nxt == '/*':
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == '#':
+            in_comment = True
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = True
+            str_char = ch
+            i += 1
+            continue
+        if ch == '[':
+            depth += 1
+        elif ch == ']':
+            depth -= 1
+            if depth == 0:
+                # i points at ']'
+                return (m.start(), i, m.group(1))
+        i += 1
+    return None
+
+
+def package_in_config(text: str, attr: str) -> bool:
+    """Rough check whether attr already appears as a package entry."""
+    # Match the attr as a standalone token (not inside a string/comment is hard, but good enough).
+    # We look for the attr on its own line or surrounded by whitespace.
+    name = attr.rsplit(".", 1)[-1] if "." not in attr else attr
+    # Check both full attr and bare name.
+    patterns = [re.escape(attr)]
+    if name != attr:
+        patterns.append(re.escape(name))
+    for pat in patterns:
+        if re.search(r'(?<![\w.\-"])' + pat + r'(?![\w.\-"])', text):
+            # Make sure it's inside the systemPackages block, not elsewhere.
+            pass
+    # More precise: only search inside the block.
+    block = find_system_packages_block(text)
+    if not block:
+        return False
+    _, end, _ = block
+    m = re.search(r'(environment\.systemPackages\s*=\s*(?:with\s+pkgs;\s*)?\[)', text)
+    if not m:
+        return False
+    segment = text[m.end():end]
+    # Check full attr first (for dotted like python3Packages.foo)
+    if re.search(r'(?<![\w.\-"])' + re.escape(attr) + r'(?![\w.\-"])', segment):
+        return True
+    return False
+
+def add_package_to_config(attr: str, config_path: str = DEFAULT_CONFIG) -> Tuple[bool, str]:
+    """
+    Add attr to environment.systemPackages in configuration.nix.
+    Returns (success, message).
+    """
+    if not os.path.exists(config_path):
+        return False, f"Config not found: {config_path}"
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except Exception as e:
+        return False, f"Failed to read {config_path}: {e}"
+
+    if package_in_config(text, attr):
+        return False, f"'{attr}' already appears to be in {config_path} (no change made)."
+
+    block = find_system_packages_block(text)
+    if not block:
+        return False, (
+            f"Could not find an 'environment.systemPackages = [ ... ];' block in {config_path}.\n"
+            "Please add the package manually."
+        )
+
+    _, end_idx, _ = block
+    # Determine indentation from the line containing the closing bracket.
+    line_start = text.rfind('\n', 0, end_idx) + 1
+    closing_line = text[line_start:end_idx]  # content before ']'
+    # Use the indentation of the closing ']' line, plus 2 spaces for items if it looks like items are indented.
+    # Detect existing item indentation.
+    m = re.search(r'(environment\.systemPackages\s*=\s*(?:with\s+pkgs;\s*)?\[)', text)
+    assert m
+    block_body = text[m.end():end_idx]
+    # Find indentation of last non-empty item line
+    item_indent = "    "
+    for line in reversed(block_body.splitlines()):
+        if line.strip() and not line.strip().startswith('#'):
+            m2 = re.match(r'^(\s*)', line)
+            if m2 and m2.group(1):
+                item_indent = m2.group(1)
+            break
+    else:
+        # no items; derive from closing bracket indent
+        m2 = re.match(r'^(\s*)', closing_line)
+        base = m2.group(1) if m2 else "  "
+        item_indent = base + "  "
+
+    insert = f"{item_indent}{attr}\n"
+    # If the block ends right before ']' on same line as content, put on new line nicely.
+    # Insert before the closing ']'
+    new_text = text[:end_idx] + insert + text[end_idx:]
+
+    # Backup then write
+    backup_path = config_path + ".nix-tui-store.bak"
+    try:
+        if not os.path.exists(backup_path):
+            with open(backup_path, "w", encoding="utf-8") as f:
+                f.write(text)
+        with open(config_path, "w", encoding="utf-8") as f:
+            f.write(new_text)
+    except Exception as e:
+        return False, f"Failed to write {config_path}: {e}"
+
+    return True, f"Added '{attr}' to {config_path}.\nBackup saved to {backup_path} (first edit only).\n\nRun 'sudo nixos-rebuild switch' to apply."
+
+
+def rebuild_system() -> Tuple[int, str]:
+    """Run nixos-rebuild switch. Returns (rc, combined_output)."""
+    cmd = ["nixos-rebuild", "switch"]
+    rc, out, err = run_cmd(cmd, timeout=1800)
+    combined = (out + ("\n" + err if err else "")).strip()
+    return rc, combined
+
+# ---------------------------- TUI ---------------------------------
+
+class UI:
+    def __init__(self, stdscr):
+        self.stdscr = stdscr
+        self.query = ""
+        self.results: List[Package] = []
+        self.selected = 0
+        self.scroll = 0
+        self.status = "Type to search, Enter to run search, q to quit."
+        self.last_error: Optional[str] = None
+        self.searching = False
+        curses.curs_set(1)
+        self.stdscr.nodelay(False)
+        self.stdscr.keypad(True)
+        self._init_colors()
+
+    def _init_colors(self):
+        self.has_colors = False
+        if curses.has_colors():
+            try:
+                curses.start_color()
+                curses.use_default_colors()
+                curses.init_pair(1, curses.COLOR_CYAN, -1)    # title
+                curses.init_pair(2, curses.COLOR_BLACK, curses.COLOR_CYAN)  # selected
+                curses.init_pair(3, curses.COLOR_GREEN, -1)   # good
+                curses.init_pair(4, curses.COLOR_YELLOW, -1)  # warn
+                curses.init_pair(5, curses.COLOR_RED, -1)     # err
+                curses.init_pair(6, curses.COLOR_MAGENTA, -1) # meta
+                self.has_colors = True
+            except Exception:
+                self.has_colors = False
+
+    def color(self, n):
+        if self.has_colors:
+            return curses.color_pair(n)
+        return 0
+
+    def safe_add(self, y, x, text, attr=0):
+        h, w = self.stdscr.getmaxyx()
+        if y < 0 or y >= h or x < 0 or x >= w:
+            return
+        text = text[: max(0, w - x - 1)]
+        if not text:
+            return
+        try:
+            self.stdscr.addnstr(y, x, text, w - x - 1, attr)
+        except curses.error:
+            pass
+
+    def draw(self, mode="search"):
+        self.stdscr.erase()
+        h, w = self.stdscr.getmaxyx()
+        title = f" {APP_NAME} - NixOS package browser "
+        self.safe_add(0, 0, title.ljust(w - 1), self.color(1) | curses.A_BOLD)
+        self.safe_add(1, 0, "Search: " + self.query, curses.A_BOLD)
+        self.safe_add(2, 0, "─" * max(0, w - 1), self.color(6))
+
+        if mode == "search":
+            list_top = 3
+            list_h = max(1, h - 6)
+            self._draw_results(list_top, list_h, w)
+            # details pane line
+            detail_y = h - 3
+            if 0 <= detail_y < h:
+                self.safe_add(detail_y, 0, "─" * max(0, w - 1), self.color(6))
+            # status / help
+            help_line = "Enter: search | Up/Down: select | Right/Enter on result: details | Tab: details | q: quit"
+            status_line = self.status
+            if self.last_error:
+                self.safe_add(h - 2, 0, "Err: " + self.last_error.replace("\n", " ")[:w-6], self.color(5))
+            else:
+                self.safe_add(h - 2, 0, status_line, self.color(4))
+            self.safe_add(h - 1, 0, help_line, self.color(6))
+            # place cursor in search box
+            cx = min(len("Search: " + self.query), w - 2)
+            try:
+                curses.curs_set(1)
+                self.stdscr.move(1, cx)
+            except curses.error:
+                pass
+        self.stdscr.refresh()
+
+    def _draw_results(self, top, height, w):
+        if not self.results:
+            msg = "(no results yet - type a query and press Enter)" if not self.last_error else "(search error)"
+            self.safe_add(top, 0, msg, self.color(6))
+            return
+        # adjust scroll
+        if self.selected < self.scroll:
+            self.scroll = self.selected
+        if self.selected >= self.scroll + height:
+            self.scroll = self.selected - height + 1
+        for i in range(height):
+            idx = self.scroll + i
+            if idx >= len(self.results):
+                break
+            p = self.results[idx]
+            marker = "> " if idx == self.selected else "  "
+            line = f"{marker}{p.attr}"
+            ver = f"  {p.version}" if p.version else ""
+            desc = f"  - {p.description}"
+            full = line + ver + desc
+            attr = self.color(2) | curses.A_BOLD if idx == self.selected else 0
+            self.safe_add(top + i, 0, full, attr)
+
+    def prompt(self, prompt_text: str) -> Optional[str]:
+        """Simple line input prompt at bottom of screen."""
+        h, w = self.stdscr.getmaxyx()
+        curses.curs_set(1)
+        buf = ""
+        while True:
+            self.safe_add(h - 2, 0, " " * (w - 2), 0)
+            self.safe_add(h - 2, 0, prompt_text + buf, curses.A_BOLD)
+            self.safe_add(h - 1, 0, "Enter to confirm, Esc to cancel", self.color(6))
+            self.stdscr.refresh()
+            ch = self.stdscr.get_wch()
+            if isinstance(ch, str) and ch == "\n":
+                return buf
+            if isinstance(ch, str) and ch == "\x1b":
+                return None
+            if ch in (curses.KEY_BACKSPACE, "\b", "\x7f"):
+                buf = buf[:-1]
+            elif isinstance(ch, str) and ch.isprintable():
+                buf += ch
+        return None
+
+    def message_box(self, title: str, lines: List[str], footer: str = "Press any key to continue"):
+        h, w = self.stdscr.getmaxyx()
+        win_h = min(h - 2, max(8, len(lines) + 6))
+        win_w = min(w - 4, max(40, max((len(l) for l in lines), default=0) + 6, len(title) + 6))
+        y0 = max(0, (h - win_h) // 2)
+        x0 = max(0, (w - win_w) // 2)
+        win = curses.newwin(win_h, win_w, y0, x0)
+        win.keypad(True)
+        win.box()
+        win.addnstr(0, 2, f" {title} ", win_w - 4, self.color(1) | curses.A_BOLD)
+        max_lines = win_h - 4
+        for i, line in enumerate(lines[:max_lines]):
+            try:
+                win.addnstr(1 + i, 2, line[: win_w - 4], 0)
+            except curses.error:
+                pass
+        try:
+            win.addnstr(win_h - 2, 2, footer[: win_w - 4], self.color(6))
+        except curses.error:
+            pass
+        win.refresh()
+        win.get_wch()
+
+    def menu(self, title: str, items: List[str], subtitle: str = "") -> Optional[int]:
+        """Return selected index or None on cancel."""
+        sel = 0
+        while True:
+            h, w = self.stdscr.getmaxyx()
+            win_h = min(h - 2, max(8, len(items) + 7 + (1 if subtitle else 0)))
+            win_w = min(w - 4, max(50, max((len(s) for s in items), default=0) + 8, len(title) + 6))
+            y0 = max(0, (h - win_h) // 2)
+            x0 = max(0, (w - win_w) // 2)
+            win = curses.newwin(win_h, win_w, y0, x0)
+            win.keypad(True)
+            win.box()
+            try:
+                win.addnstr(0, 2, f" {title} ", win_w - 4, self.color(1) | curses.A_BOLD)
+            except curses.error:
+                pass
+            row = 1
+            if subtitle:
+                for sl in textwrap.wrap(subtitle, win_w - 4)[:2]:
+                    try:
+                        win.addnstr(row, 2, sl, self.color(6))
+                    except curses.error:
+                        pass
+                    row += 1
+            for i, item in enumerate(items):
+                attr = self.color(2) | curses.A_BOLD if i == sel else 0
+                prefix = "> " if i == sel else "  "
+                try:
+                    win.addnstr(row + i, 2, (prefix + item)[: win_w - 4], attr)
+                except curses.error:
+                    pass
+            try:
+                win.addnstr(win_h - 2, 2, "Up/Down select, Enter confirm, Esc/q back"[:win_w-4], self.color(6))
+            except curses.error:
+                pass
+            win.refresh()
+            ch = win.get_wch()
+            if ch in (curses.KEY_UP, "k"):
+                sel = (sel - 1) % len(items)
+            elif ch in (curses.KEY_DOWN, "j"):
+                sel = (sel + 1) % len(items)
+            elif ch in ("\n", "\r", curses.KEY_ENTER):
+                return sel
+            elif ch in ("\x1b", "q", "Q"):
+                return None
+
+    def run_external(self, cmd: List[str], title: str = "Running command"):
+        """Suspend curses and run a command interactively."""
+        curses.def_prog_mode()
+        curses.endwin()
+        try:
+            print(f"\n== {title} ==")
+            print("$ " + " ".join(cmd))
+            print()
+            rc = subprocess.call(cmd)
+            print()
+            if rc == 0:
+                print(f"[{APP_NAME}] Command finished successfully (exit {rc}).")
+            else:
+                print(f"[{APP_NAME}] Command exited with code {rc}.")
+        except FileNotFoundError:
+            print(f"[{APP_NAME}] Command not found: {cmd[0]}")
+            rc = 127
+        except KeyboardInterrupt:
+            print(f"\n[{APP_NAME}] Interrupted.")
+            rc = 130
+        except Exception as e:
+            print(f"[{APP_NAME}] Error: {e}")
+            rc = 1
+        input("\nPress Enter to return to nix-tui-store...")
+        # restore curses
+        self.stdscr = curses.initscr()
+        self.stdscr.keypad(True)
+        self._init_colors()
+        curses.reset_prog_mode()
+        self.stdscr.refresh()
+        return rc
+
+    def show_package(self, pkg: Package):
+        while True:
+            h, w = self.stdscr.getmaxyx()
+            self.stdscr.erase()
+            title = f" {APP_NAME} - package details "
+            self.safe_add(0, 0, title.ljust(w - 1), self.color(1) | curses.A_BOLD)
+            lines = [
+                f"Attribute:   {pkg.attr}",
+                f"Full attr:   {pkg.full_attr}",
+                f"Name:        {pkg.pname}",
+                f"Version:     {pkg.version or '(unknown)'}",
+                "",
+                "Description:",
+            ]
+            # wrap description
+            desc_lines = textwrap.wrap(pkg.description or "(no description)", max(20, w - 4)) or ["(no description)"]
+            lines.extend(desc_lines)
+            lines.append("")
+            lines.append("Actions:")
+            lines.append("  [t] Try it out (nix-shell -p ...)")
+            lines.append("  [i] Install for current user (nix-env -iA ...)")
+            if is_root():
+                lines.append("  [s] Install system-wide (add to configuration.nix)")
+                lines.append("  [S] Install system-wide + run nixos-rebuild switch")
+            else:
+                lines.append("  [s] Install system-wide (LOCKED - run script with sudo)")
+            lines.append("  [b] Back")
+
+            for i, line in enumerate(lines[: max(0, h - 2)]):
+                attr = 0
+                if line.startswith("Attribute:") or line.startswith("Name:"):
+                    attr = curses.A_BOLD
+                if "LOCKED" in line:
+                    attr = self.color(5)
+                if line.startswith("  [t]") or line.startswith("  [i]") or line.startswith("  [s]") or line.startswith("  [S]"):
+                    attr = self.color(3)
+                if line.startswith("Description:") or line.startswith("Actions:"):
+                    attr = self.color(6) | curses.A_BOLD
+                self.safe_add(1 + i, 0, line, attr)
+
+            self.safe_add(h - 1, 0, "Press t/i/s/S/b or q to go back.  (System-wide edits /etc/nixos/configuration.nix)", self.color(6))
+            self.stdscr.refresh()
+            ch = self.stdscr.get_wch()
+
+            if ch in ("b", "q", "Q", "\x1b"):
+                return
+            elif ch in ("t", "T"):
+                self.do_try(pkg)
+            elif ch in ("i", "I"):
+                self.do_user_install(pkg)
+            elif ch == "s":
+                self.do_system_install(pkg, rebuild=False)
+            elif ch == "S":
+                self.do_system_install(pkg, rebuild=True)
+
+    def do_try(self, pkg: Package):
+        # Use the bare attr (or pname) for nix-shell -p; prefer pname-like attr leaf when it's a top-level package.
+        # For nested attrs (python3Packages.foo) the full attr is needed.
+        shell_attr = pkg.attr
+        # nix-shell -p takes attributes from nixpkgs by default; dotted paths work.
+        cmd = nix_shell_cmd(shell_attr)
+        self.run_external(cmd, title=f"Trying {pkg.attr} in a nix-shell")
+
+    def is_nix_env_compatible(self) -> bool:
+        # nix-env errors on 'nix profile'-managed profiles. Detect that.
+        rc, out, err = run_cmd(["nix-env", "--version"], timeout=10)
+        if rc != 0:
+            return False
+        # Probe: nix-env -q on the user profile; incompatible profiles error out.
+        rc, out, err = run_cmd(["nix-env", "-q"], timeout=20)
+        combined = (out + "\n" + err).lower()
+        if "incompatible" in combined and "nix profile" in combined:
+            return False
+        return True
+
+    def do_user_install(self, pkg: Package):
+        # Prefer the user's requested method (nix-env -iA). If the profile is
+        # incompatible with nix-env, fall back to `nix profile install`.
+        if self.is_nix_env_compatible():
+            cmd = nix_env_install_cmd(pkg.attr)
+            title = f"Installing {pkg.attr} for current user (nix-env)"
+        else:
+            # Show a small notice then use nix profile install fallback.
+            cmd = nix_profile_install_cmd(pkg.attr)
+            title = f"Installing {pkg.attr} for current user (nix profile fallback)"
+            self.message_box(
+                "nix-env not compatible",
+                [
+                    "Your profile is managed by 'nix profile' and is not",
+                    "compatible with 'nix-env -iA'.",
+                    "",
+                    "Falling back to:",
+                    "  " + " ".join(cmd),
+                ],
+                footer="Press any key to continue",
+            )
+        self.run_external(cmd, title=title)
+
+    def do_system_install(self, pkg: Package, rebuild: bool = False):
+        if not is_root():
+            self.message_box(
+                "Permission denied",
+                [
+                    "System-wide installation is locked.",
+                    "",
+                    "This action modifies /etc/nixos/configuration.nix",
+                    "and must be run as root/sudo.",
+                    "",
+                    "Re-run with:",
+                    f"  sudo {APP_NAME}",
+                ],
+                footer="Press any key to go back",
+            )
+            return
+
+        config_path = os.environ.get("NIXOS_CONFIG", DEFAULT_CONFIG)
+        # If NIXOS_CONFIG points to a directory or a flake, fall back to /etc/nixos/configuration.nix
+        if os.path.isdir(config_path):
+            config_path = os.path.join(config_path, "configuration.nix")
+        if not config_path.endswith(".nix"):
+            config_path = DEFAULT_CONFIG
+
+        ok, msg = add_package_to_config(pkg.attr, config_path)
+        lines = msg.splitlines() or [msg]
+        if not ok:
+            self.message_box("System install", lines, footer="Press any key to go back")
+            return
+
+        if rebuild:
+            self.message_box("System install", lines + ["", "Starting nixos-rebuild switch..."], footer="Press any key to continue")
+            rc = self.run_external(["nixos-rebuild", "switch"], title="nixos-rebuild switch")
+            if rc != 0:
+                self.message_box("Rebuild failed", [f"nixos-rebuild switch exited with code {rc}.", "", "The package was added to configuration.nix but the system was not rebuilt successfully."], footer="Press any key to go back")
+            else:
+                self.message_box("Rebuild complete", [f"'{pkg.attr}' was added and nixos-rebuild switch completed."], footer="Press any key to go back")
+        else:
+            lines2 = lines + ["", "To apply now, run:", "  sudo nixos-rebuild switch"]
+            self.message_box("System install", lines2, footer="Press any key to go back")
+
+
+def main_loop(stdscr):
+    ui = UI(stdscr)
+    while True:
+        ui.draw(mode="search")
+        ch = stdscr.get_wch()
+
+        if isinstance(ch, str) and ch in ("q", "Q") and not ui.query:
+            # quit only when query is empty; otherwise 'q' is part of query
+            # But we also want a way to quit. Use Esc or Ctrl+C.
+            return
+        if ch == "\x1b":  # Esc
+            if ui.query:
+                ui.query = ""
+                ui.status = "Cleared search."
+            else:
+                return
+            continue
+        if ch in (curses.KEY_ENTER, "\n", "\r"):
+            if ui.results:
+                # if there are results, Enter opens details for selected; use Ctrl+S? no.
+                # Distinguish: if user just typed, Enter should search. If no change since last search, open details.
+                pass
+            # Perform search
+            q = ui.query.strip()
+            if not q:
+                ui.status = "Type a search term first."
+                continue
+            ui.status = f"Searching nixpkgs for '{q}'..."
+            ui.last_error = None
+            ui.draw(mode="search")
+            curses.curs_set(0)
+            results, err = nix_search(q)
+            curses.curs_set(1)
+            if err:
+                ui.last_error = err
+                ui.results = []
+                ui.selected = 0
+                ui.scroll = 0
+                ui.status = "Search failed."
+            else:
+                ui.results = results
+                ui.selected = 0
+                ui.scroll = 0
+                if results:
+                    ui.status = f"Found {len(results)} result(s). Use arrows to select, Tab to open details."
+                else:
+                    ui.status = f"No packages found for '{q}'."
+            continue
+        if ch == "\t":
+            if ui.results:
+                ui.show_package(ui.results[ui.selected])
+            continue
+        if ch == curses.KEY_DOWN:
+            if ui.results:
+                ui.selected = min(len(ui.results) - 1, ui.selected + 1)
+            continue
+        if ch == curses.KEY_UP:
+            if ui.results:
+                ui.selected = max(0, ui.selected - 1)
+            continue
+        if ch == curses.KEY_NPAGE:  # page down
+            if ui.results:
+                ui.selected = min(len(ui.results) - 1, ui.selected + 10)
+            continue
+        if ch == curses.KEY_PPAGE:  # page up
+            if ui.results:
+                ui.selected = max(0, ui.selected - 10)
+            continue
+        if ch == curses.KEY_RIGHT:
+            if ui.results:
+                ui.show_package(ui.results[ui.selected])
+            continue
+        if ch in (curses.KEY_BACKSPACE, "\b", "\x7f"):
+            ui.query = ui.query[:-1]
+            continue
+        if isinstance(ch, str) and ch.isprintable():
+            # If query is empty and user presses 'q', quit. We handled above.
+            # Add char to query.
+            ui.query += ch
+            continue
+        # ignore other keys
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        print(f"""\
+{APP_NAME} - TUI package browser for NixOS
+
+Usage:
+  {APP_NAME}            Launch the TUI
+  sudo {APP_NAME}       Launch with system-wide install enabled
+
+Keys (search screen):
+  Type              Enter search query
+  Enter             Search nixpkgs
+  Up/Down           Select package
+  Tab / Right       Open package details/actions
+  Backspace         Delete character
+  Esc               Clear query / quit
+  q                 Quit (when query is empty)
+
+Package actions:
+  t  Try it out     Runs: nix-shell -p <package>
+  i  User install   Runs: nix-env -iA nixpkgs.<package>
+  s  System install Adds package to /etc/nixos/configuration.nix (root only)
+  S  System install + nixos-rebuild switch (root only)
+
+Notes:
+  - System-wide install is locked unless running as root/sudo.
+  - Searches use: nix search nixpkgs --json <query>
+  - Config edits target /etc/nixos/configuration.nix by default
+    (or $NIXOS_CONFIG if it points to a .nix file).
+  - User install uses: nix-env -iA nixpkgs.<package>
+    (falls back to `nix profile install nixpkgs#<package>` when the profile
+    is not compatible with nix-env).
+""")
+        return
+
+    # sanity checks
+    for cmd in ("nix", "nix-shell"):
+        if not shutil.which(cmd):
+            print(f"Error: required command '{cmd}' not found in PATH.", file=sys.stderr)
+            sys.exit(1)
+
+    try:
+        curses.wrapper(main_loop)
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
