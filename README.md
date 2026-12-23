@@ -8,6 +8,7 @@ Built as a single Python script (standard library only, uses `curses`) so it run
 
 - Browse/search packages from `nixpkgs` using `nix search nixpkgs --json <query>`
 - View package attribute, name, version, and description
+- **Queue / "download later" list**: add multiple packages to a saved list, remove them later, then select which ones to install/try using the built-in install methods
 - Multiple install / try actions per package:
   - **Try it out (nix-shell)**: `nix-shell -p <package>`
   - **Try it out (flakes)**: `nix shell nixpkgs#<package> -c $SHELL`
@@ -64,12 +65,15 @@ sudo nix-tui-store
 - Type: enter a search query
 - `Enter`: run search
 - `Up` / `Down`: select a package
+- `Space`: add/remove selected package to the install/download list (queue)
+- `L` / `Ctrl-L`: open the queue/list screen (`l` also works when the query is empty)
 - `Tab` / `Right`: open package details/actions
 - `Backspace`: delete character
 - `Esc`: clear query / quit
 - `q`: quit (when query is empty)
 
 **Package details**
+- `a` / `Space`: add/remove package from the queue
 - `t`: try in a temporary shell (`nix-shell -p <package>`)
 - `f`: try with flakes (`nix shell nixpkgs#<package> -c $SHELL`)
 - `i`: install for current user (`nix-env -iA nixpkgs.<package>`)
@@ -78,6 +82,16 @@ sudo nix-tui-store
 - `s`: add to `environment.systemPackages` in `configuration.nix` (root/sudo only)
 - `S`: add to config and run `nixos-rebuild switch` (root/sudo only)
 - `b` / `Esc`: back
+
+**Queue / download-later list**
+- `Space`: mark/unmark a package
+- `a`: mark/unmark all
+- `n`: clear marks
+- `d` / `Del`: remove marked (or current) package(s) from the list
+- `Enter`: choose an action for marked package(s) (download/build only, try, install, add to HM/system config, etc.)
+- `b` / `Esc`: back
+
+The queue is saved to `~/.local/share/nix-tui-store/queue.json` (or under `$XDG_DATA_HOME`), so you can add packages now and come back later.
 
 ## Notes
 

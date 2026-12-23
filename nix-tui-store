@@ -18,18 +18,58 @@ from __future__ import annotations
 import curses
 import json
 import os
+import pwd
 import re
 import shutil
 import subprocess
 import sys
 import textwrap
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
 from typing import List, Optional, Tuple
 
 APP_NAME = "nix-tui-store"
 DEFAULT_CONFIG = "/etc/nixos/configuration.nix"
 DEFAULT_HOME_CONFIG = "/etc/nixos/home.nix"
 DEFAULT_FLAKE = "/etc/nixos/flake.nix"
+
+
+def _invoking_user_home() -> str:
+    # When running under sudo, keep the queue in the invoking user's home by default.
+    sudo_user = os.environ.get("SUDO_USER")
+    if sudo_user and is_root():
+        try:
+            return pwd.getpwnam(sudo_user).pw_dir
+        except KeyError:
+            return os.path.expanduser("~")
+    return os.path.expanduser("~")
+
+
+def get_data_dir() -> str:
+    home = _invoking_user_home()
+    # When running via sudo, ignore root's XDG_DATA_HOME and use invoking user's data dir.
+    if os.environ.get("SUDO_USER") and is_root():
+        base = os.path.join(home, ".local", "share")
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    return os.path.join(base, APP_NAME)
+
+
+def get_queue_path() -> str:
+    return os.path.join(get_data_dir(), "queue.json")
+
+
+def _maybe_chown_to_invoking_user(path: str) -> None:
+    """If running as root via sudo, make created files owned by the invoking user."""
+    if not is_root():
+        return
+    sudo_user = os.environ.get("SUDO_USER")
+    if not sudo_user:
+        return
+    try:
+        pw = pwd.getpwnam(sudo_user)
+        os.chown(path, pw.pw_uid, pw.pw_gid)
+    except Exception:
+        pass
 
 
 @dataclass
@@ -39,6 +79,53 @@ class Package:
     pname: str
     version: str
     description: str
+
+
+def load_queue() -> List[Package]:
+    path = get_queue_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        items = []
+        for item in data if isinstance(data, list) else []:
+            if not isinstance(item, dict):
+                continue
+            attr = item.get("attr")
+            if not attr:
+                continue
+            items.append(Package(
+                attr=attr,
+                full_attr=item.get("full_attr") or attr,
+                pname=item.get("pname") or attr.rsplit(".", 1)[-1],
+                version=item.get("version") or "",
+                description=item.get("description") or "(no description)",
+            ))
+        return items
+    except FileNotFoundError:
+        return []
+    except Exception:
+        return []
+
+
+def save_queue(items: List[Package]) -> Tuple[bool, str]:
+    path = get_queue_path()
+    d = os.path.dirname(path)
+    try:
+        os.makedirs(d, exist_ok=True)
+        _maybe_chown_to_invoking_user(d)
+        # also chown parent dirs we may have created under ~/.local/share
+        parent = os.path.dirname(d)
+        if parent:
+            _maybe_chown_to_invoking_user(parent)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump([asdict(p) for p in items], f, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+        _maybe_chown_to_invoking_user(path)
+        return True, path
+    except Exception as e:
+        return False, str(e)
 
 
 def run_cmd(cmd: List[str], timeout: int = 120) -> Tuple[int, str, str]:
@@ -448,6 +535,7 @@ class UI:
         self.status = "Type to search, Enter to run search, q to quit."
         self.last_error: Optional[str] = None
         self.searching = False
+        self.queue: List[Package] = load_queue()
         curses.curs_set(1)
         self.stdscr.nodelay(False)
         self.stdscr.keypad(True)
@@ -503,8 +591,8 @@ class UI:
             if 0 <= detail_y < h:
                 self.safe_add(detail_y, 0, "─" * max(0, w - 1), self.color(6))
             # status / help
-            help_line = "Enter: search | Up/Down: select | Right/Enter on result: details | Tab: details | q: quit"
-            status_line = self.status
+            help_line = "Enter: search | Up/Down: select | Space: queue add/remove | L/Ctrl-L: list | Tab: details | q: quit"
+            status_line = f"[queue: {len(self.queue)}] {self.status}"
             if self.last_error:
                 self.safe_add(h - 2, 0, "Err: " + self.last_error.replace("\n", " ")[:w-6], self.color(5))
             else:
@@ -534,8 +622,9 @@ class UI:
             if idx >= len(self.results):
                 break
             p = self.results[idx]
-            marker = "> " if idx == self.selected else "  "
-            line = f"{marker}{p.attr}"
+            queued = "[+]" if self.in_queue(p.attr) else "[ ]"
+            marker = ">" if idx == self.selected else " "
+            line = f"{marker} {queued} {p.attr}"
             ver = f"  {p.version}" if p.version else ""
             desc = f"  - {p.description}"
             full = line + ver + desc
@@ -586,148 +675,248 @@ class UI:
         win.refresh()
         win.get_wch()
 
-    def menu(self, title: str, items: List[str], subtitle: str = "") -> Optional[int]:
-        """Return selected index or None on cancel."""
+    def in_queue(self, attr: str) -> bool:
+        return any(p.attr == attr for p in self.queue)
+
+    def toggle_queue(self, pkg: Package) -> bool:
+        """Toggle package in queue. Returns True if now in queue."""
+        for i, p in enumerate(self.queue):
+            if p.attr == pkg.attr:
+                self.queue.pop(i)
+                save_queue(self.queue)
+                return False
+        self.queue.append(pkg)
+        save_queue(self.queue)
+        return True
+
+    def remove_from_queue(self, attr: str) -> None:
+        self.queue = [p for p in self.queue if p.attr != attr]
+        save_queue(self.queue)
+
+    def show_queue(self):
+        """Show queued packages and allow selecting/removing/installing."""
         sel = 0
+        marked = set()  # attrs marked for batch action
         while True:
-            h, w = self.stdscr.getmaxyx()
-            win_h = min(h - 2, max(8, len(items) + 7 + (1 if subtitle else 0)))
-            win_w = min(w - 4, max(50, max((len(s) for s in items), default=0) + 8, len(title) + 6))
-            y0 = max(0, (h - win_h) // 2)
-            x0 = max(0, (w - win_w) // 2)
-            win = curses.newwin(win_h, win_w, y0, x0)
-            win.keypad(True)
-            win.box()
-            try:
-                win.addnstr(0, 2, f" {title} ", win_w - 4, self.color(1) | curses.A_BOLD)
-            except curses.error:
-                pass
-            row = 1
-            if subtitle:
-                for sl in textwrap.wrap(subtitle, win_w - 4)[:2]:
-                    try:
-                        win.addnstr(row, 2, sl, self.color(6))
-                    except curses.error:
-                        pass
-                    row += 1
-            for i, item in enumerate(items):
-                attr = self.color(2) | curses.A_BOLD if i == sel else 0
-                prefix = "> " if i == sel else "  "
-                try:
-                    win.addnstr(row + i, 2, (prefix + item)[: win_w - 4], attr)
-                except curses.error:
-                    pass
-            try:
-                win.addnstr(win_h - 2, 2, "Up/Down select, Enter confirm, Esc/q back"[:win_w-4], self.color(6))
-            except curses.error:
-                pass
-            win.refresh()
-            ch = win.get_wch()
-            if ch in (curses.KEY_UP, "k"):
-                sel = (sel - 1) % len(items)
-            elif ch in (curses.KEY_DOWN, "j"):
-                sel = (sel + 1) % len(items)
-            elif ch in ("\n", "\r", curses.KEY_ENTER):
-                return sel
-            elif ch in ("\x1b", "q", "Q"):
-                return None
-
-    def run_external(self, cmd: List[str], title: str = "Running command"):
-        """Suspend curses and run a command interactively."""
-        curses.def_prog_mode()
-        curses.endwin()
-        try:
-            print(f"\n== {title} ==")
-            print("$ " + " ".join(cmd))
-            print()
-            rc = subprocess.call(cmd)
-            print()
-            if rc == 0:
-                print(f"[{APP_NAME}] Command finished successfully (exit {rc}).")
-            else:
-                print(f"[{APP_NAME}] Command exited with code {rc}.")
-        except FileNotFoundError:
-            print(f"[{APP_NAME}] Command not found: {cmd[0]}")
-            rc = 127
-        except KeyboardInterrupt:
-            print(f"\n[{APP_NAME}] Interrupted.")
-            rc = 130
-        except Exception as e:
-            print(f"[{APP_NAME}] Error: {e}")
-            rc = 1
-        input("\nPress Enter to return to nix-tui-store...")
-        # restore curses
-        self.stdscr = curses.initscr()
-        self.stdscr.keypad(True)
-        self._init_colors()
-        curses.reset_prog_mode()
-        self.stdscr.refresh()
-        return rc
-
-    def show_package(self, pkg: Package):
-        while True:
+            self.queue = load_queue() if not self.queue else self.queue
             h, w = self.stdscr.getmaxyx()
             self.stdscr.erase()
-            title = f" {APP_NAME} - package details "
-            self.safe_add(0, 0, title.ljust(w - 1), self.color(1) | curses.A_BOLD)
-            lines = [
-                f"Attribute:   {pkg.attr}",
-                f"Full attr:   {pkg.full_attr}",
-                f"Name:        {pkg.pname}",
-                f"Version:     {pkg.version or '(unknown)'}",
-                "",
-                "Description:",
-            ]
-            # wrap description
-            desc_lines = textwrap.wrap(pkg.description or "(no description)", max(20, w - 4)) or ["(no description)"]
-            lines.extend(desc_lines)
-            lines.append("")
-            lines.append("Actions:")
-            lines.append("  [t] Try it out (nix-shell -p <package>)")
-            lines.append("  [f] Try with flakes (nix shell nixpkgs#<package>)")
-            lines.append("  [i] Install for current user (nix-env -iA <package>)")
-            lines.append("  [p] Install with flakes profile (nix profile install nixpkgs#<package>)")
-            if is_root():
-                lines.append("  [h] Install via Home Manager (add to home.packages in home.nix)")
-                lines.append("  [s] Install system-wide (add to environment.systemPackages)")
-                lines.append("  [S] Install system-wide + run nixos-rebuild switch")
+            title = f" {APP_NAME} - download/install list ({len(self.queue)} items) "
+            self.safe_add(0, 0, title.ljust(max(0, w - 1)), self.color(1) | curses.A_BOLD)
+            self.safe_add(1, 0, f"Queue file: {get_queue_path()}"[: max(0, w - 2)], self.color(6))
+
+            list_top = 3
+            list_h = max(1, h - 6)
+            if not self.queue:
+                self.safe_add(list_top, 0, "(queue is empty)  - add packages from search with Space or 'a'", self.color(6))
             else:
-                lines.append("  [h] Install via Home Manager (LOCKED - run script with sudo)")
-                lines.append("  [s] Install system-wide (LOCKED - run script with sudo)")
-            lines.append("  [b] Back")
+                if sel >= len(self.queue):
+                    sel = max(0, len(self.queue) - 1)
+                scroll = 0
+                if sel >= list_h:
+                    scroll = sel - list_h + 1
+                for i in range(list_h):
+                    idx = scroll + i
+                    if idx >= len(self.queue):
+                        break
+                    p = self.queue[idx]
+                    mark = "[x]" if p.attr in marked else "[ ]"
+                    cur = ">" if idx == sel else " "
+                    line = f"{cur} {mark} {p.attr}  {p.version}  - {p.description}"
+                    attr = self.color(2) | curses.A_BOLD if idx == sel else 0
+                    self.safe_add(list_top + i, 0, line, attr)
 
-            for i, line in enumerate(lines[: max(0, h - 2)]):
-                attr = 0
-                if line.startswith("Attribute:") or line.startswith("Name:") or line.startswith("Full attr:"):
-                    attr = curses.A_BOLD
-                if "LOCKED" in line:
-                    attr = self.color(5)
-                if line.startswith("  [t]") or line.startswith("  [f]") or line.startswith("  [i]") or line.startswith("  [p]") or line.startswith("  [h]") or line.startswith("  [s]") or line.startswith("  [S]"):
-                    attr = self.color(3)
-                if line.startswith("Description:") or line.startswith("Actions:"):
-                    attr = self.color(6) | curses.A_BOLD
-                self.safe_add(1 + i, 0, line, attr)
-
-            self.safe_add(h - 1, 0, "t/f try | i/p install (user) | h home-manager | s/S system | b back", self.color(6))
+            self.safe_add(h - 3, 0, "─" * max(0, w - 1), self.color(6))
+            selected_count = len(marked)
+            self.safe_add(h - 2, 0, f"Marked: {selected_count}   (mark packages, then choose an install method)"[: max(0, w - 2)], self.color(4))
+            self.safe_add(h - 1, 0, "Space: mark | a: mark all | n: none | d/Del: remove | Enter: actions | b/Esc: back"[: max(0, w - 2)], self.color(6))
             self.stdscr.refresh()
-            ch = self.stdscr.get_wch()
 
-            if ch in ("b", "q", "Q", "\x1b"):
+            ch = self.stdscr.get_wch()
+            if ch in ("b", "q", "\x1b"):
                 return
-            elif ch in ("t", "T"):
-                self.do_try(pkg)
-            elif ch in ("f", "F"):
-                self.do_try_flake(pkg)
-            elif ch in ("i", "I"):
-                self.do_user_install(pkg)
-            elif ch in ("p", "P"):
-                self.do_flake_profile_install(pkg)
-            elif ch in ("h", "H"):
-                self.do_home_manager_install(pkg)
-            elif ch == "s":
-                self.do_system_install(pkg, rebuild=False)
-            elif ch == "S":
-                self.do_system_install(pkg, rebuild=True)
+            if not self.queue:
+                continue
+            if ch in (curses.KEY_UP, "k"):
+                sel = (sel - 1) % len(self.queue)
+            elif ch in (curses.KEY_DOWN, "j"):
+                sel = (sel + 1) % len(self.queue)
+            elif ch == " ":
+                attr = self.queue[sel].attr
+                if attr in marked:
+                    marked.remove(attr)
+                else:
+                    marked.add(attr)
+                if sel < len(self.queue) - 1:
+                    sel += 1
+            elif ch in ("a", "A"):
+                if len(marked) == len(self.queue):
+                    marked.clear()
+                else:
+                    marked = {p.attr for p in self.queue}
+            elif ch in ("n", "N"):
+                marked.clear()
+            elif ch in ("d", "D", curses.KEY_DC):
+                # remove marked if any, else current
+                to_remove = set(marked) if marked else {self.queue[sel].attr}
+                self.queue = [p for p in self.queue if p.attr not in to_remove]
+                save_queue(self.queue)
+                marked -= to_remove
+                if sel >= len(self.queue):
+                    sel = max(0, len(self.queue) - 1)
+            elif ch in ("\n", "\r", curses.KEY_ENTER):
+                # choose action for marked (or current if none marked)
+                targets = [p for p in self.queue if p.attr in marked] if marked else [self.queue[sel]]
+                if not targets:
+                    continue
+                self.queue_action_menu(targets)
+                # refresh queue from disk/state; remove may have happened
+                self.queue = load_queue()
+                marked &= {p.attr for p in self.queue}
+                if sel >= len(self.queue):
+                    sel = max(0, len(self.queue) - 1)
+
+    def queue_action_menu(self, targets: List[Package]):
+        names = ", ".join(p.attr for p in targets[:5])
+        if len(targets) > 5:
+            names += f", ... (+{len(targets)-5} more)"
+        items = [
+            "Download/build only (nix build --no-link) - fetch/build now, install later",
+            "Try (nix-shell -p)          - temporary shell with selected packages",
+            "Try (flakes / nix shell)    - temporary shell with selected packages",
+            "Install (nix-env -iA)       - user install (single-user)",
+            "Install (nix profile)       - flakes profile install (user)",
+        ]
+        if is_root():
+            items += [
+                "Add to Home Manager (home.nix) - declarative",
+                "Add to system config (configuration.nix) - declarative",
+                "Add to system config + nixos-rebuild switch",
+            ]
+        else:
+            items += [
+                "Add to Home Manager (LOCKED - run with sudo)",
+                "Add to system config (LOCKED - run with sudo)",
+            ]
+        items += ["Remove selected from list", "Cancel"]
+
+        choice = self.menu("Queue action", items, subtitle=f"Selected ({len(targets)}): {names}")
+        if choice is None:
+            return
+        # map choice index based on root/non-root
+        labels = [
+            "download",
+            "try_nix_shell",
+            "try_flakes",
+            "install_nix_env",
+            "install_profile",
+        ]
+        if is_root():
+            labels += ["home_manager", "system", "system_rebuild"]
+        else:
+            labels += ["home_manager_locked", "system_locked"]
+        labels += ["remove", "cancel"]
+        action = labels[choice] if choice < len(labels) else "cancel"
+
+        if action == "cancel":
+            return
+        if action == "remove":
+            to_remove = {p.attr for p in targets}
+            self.queue = [p for p in self.queue if p.attr not in to_remove]
+            save_queue(self.queue)
+            self.status = f"Removed {len(to_remove)} package(s) from queue."
+            return
+        if action == "download":
+            cmd = ["nix", "build", "--no-link"] + [flake_ref_for_attr(p.attr) for p in targets]
+            self.run_external(cmd, title=f"Downloading/building {len(targets)} package(s) (no install)")
+            return
+        if action == "try_nix_shell":
+            cmd = ["nix-shell", "-p"] + [p.attr for p in targets]
+            self.run_external(cmd, title=f"Trying {len(targets)} package(s) in nix-shell")
+            return
+        if action == "try_flakes":
+            shell = os.environ.get("SHELL", "bash")
+            cmd = ["nix", "shell"] + [flake_ref_for_attr(p.attr) for p in targets] + ["-c", shell]
+            self.run_external(cmd, title=f"Trying {len(targets)} package(s) with nix shell (flakes)")
+            return
+        if action == "install_nix_env":
+            if self.is_nix_env_compatible():
+                # nix-env -iA can take multiple
+                cmd = ["nix-env", "-iA"] + [f"nixpkgs.{p.attr}" if not (p.attr.startswith('nixpkgs.') or p.attr.startswith('nixos.')) else p.attr for p in targets]
+                self.run_external(cmd, title=f"Installing {len(targets)} package(s) with nix-env")
+            else:
+                cmd = ["nix", "profile", "install"] + [flake_ref_for_attr(p.attr) for p in targets]
+                self.message_box(
+                    "nix-env not compatible",
+                    [
+                        "Your profile is managed by 'nix profile' and is not compatible with nix-env.",
+                        "Falling back to:",
+                        "  " + " ".join(cmd[:6]) + (" ..." if len(cmd) > 6 else ""),
+                    ],
+                    footer="Press any key to continue",
+                )
+                self.run_external(cmd, title=f"Installing {len(targets)} package(s) with nix profile (fallback)")
+            return
+        if action == "install_profile":
+            cmd = ["nix", "profile", "install"] + [flake_ref_for_attr(p.attr) for p in targets]
+            self.run_external(cmd, title=f"Installing {len(targets)} package(s) with nix profile")
+            return
+        if action in ("home_manager_locked", "system_locked"):
+            which = "Home Manager" if action == "home_manager_locked" else "System-wide"
+            self.message_box("Permission denied", [f"{which} config edits are locked.", "", "Re-run with:", f"  sudo {APP_NAME}"], footer="Press any key to go back")
+            return
+        if action == "home_manager":
+            config_path = get_home_config_path()
+            added, skipped, errors = [], [], []
+            for p in targets:
+                ok, msg = add_package_to_home_config(p.attr, config_path)
+                (added if ok else (skipped if "already appears" in msg else errors)).append((p.attr, msg))
+            lines = []
+            if added:
+                lines.append(f"Added ({len(added)}): " + ", ".join(a for a,_ in added))
+            if skipped:
+                lines.append(f"Already present ({len(skipped)}): " + ", ".join(a for a,_ in skipped))
+            if errors:
+                lines.append("Errors:")
+                for a,m in errors:
+                    lines.append(f"- {a}: {m.splitlines()[0]}")
+            lines += ["", "Apply with: sudo nixos-rebuild switch (NixOS HM module)", "or: home-manager switch (standalone HM)"]
+            self.message_box("Home Manager (queue)", lines or ["No changes."], footer="Press any key to go back")
+            return
+        if action in ("system", "system_rebuild"):
+            config_path = os.environ.get("NIXOS_CONFIG", DEFAULT_CONFIG)
+            if os.path.isdir(config_path):
+                config_path = os.path.join(config_path, "configuration.nix")
+            if not config_path.endswith(".nix"):
+                config_path = DEFAULT_CONFIG
+            added, skipped, errors = [], [], []
+            for p in targets:
+                ok, msg = add_package_to_config(p.attr, config_path)
+                (added if ok else (skipped if "already appears" in msg else errors)).append((p.attr, msg))
+            lines = []
+            if added:
+                lines.append(f"Added ({len(added)}): " + ", ".join(a for a,_ in added))
+            if skipped:
+                lines.append(f"Already present ({len(skipped)}): " + ", ".join(a for a,_ in skipped))
+            if errors:
+                lines.append("Errors:")
+                for a,m in errors:
+                    lines.append(f"- {a}: {m.splitlines()[0]}")
+            if action == "system_rebuild" and (added or skipped) and not errors:
+                lines += ["", "Starting nixos-rebuild switch..."]
+                self.message_box("System install (queue)", lines, footer="Press any key to continue")
+                rc = self.run_external(["nixos-rebuild", "switch"], title="nixos-rebuild switch")
+                if rc != 0:
+                    self.message_box("Rebuild failed", [f"nixos-rebuild switch exited with code {rc}.", "", "Config may have been updated but rebuild failed."])
+                else:
+                    self.message_box("Rebuild complete", [f"System rebuild finished (exit {rc})."])
+            else:
+                if action == "system_rebuild" and errors:
+                    lines += ["", "Skipped rebuild because of errors."]
+                else:
+                    lines += ["", "To apply now, run: sudo nixos-rebuild switch"]
+                self.message_box("System install (queue)", lines or ["No changes."], footer="Press any key to go back")
+            return
 
     def do_try(self, pkg: Package):
         # Use the bare attr (or pname) for nix-shell -p; prefer pname-like attr leaf when it's a top-level package.
@@ -927,6 +1116,22 @@ def main_loop(stdscr):
             if ui.results:
                 ui.show_package(ui.results[ui.selected])
             continue
+        if ch == " ":
+            # Space toggles queue when results are visible; otherwise allow typing space.
+            if ui.results:
+                now = ui.toggle_queue(ui.results[ui.selected])
+                ui.status = f"{'Added to' if now else 'Removed from'} queue: {ui.results[ui.selected].attr}"
+                if ui.selected < len(ui.results) - 1:
+                    ui.selected += 1
+                continue
+            # no results: fall through to type space (rarely needed)
+        if ch == "\x0c" or (isinstance(ch, str) and ch == "L"):
+            # Ctrl-L or Shift+L opens queue
+            ui.show_queue()
+            continue
+        if isinstance(ch, str) and ch == "l" and not ui.query:
+            ui.show_queue()
+            continue
         if ch in (curses.KEY_BACKSPACE, "\b", "\x7f"):
             ui.query = ui.query[:-1]
             continue
@@ -951,12 +1156,15 @@ Keys (search screen):
   Type              Enter search query
   Enter             Search nixpkgs
   Up/Down           Select package
+  Space             Add/remove selected package to install list (queue)
+  L / Ctrl-L        Open install/download list (queue) (or 'l' when query is empty)
   Tab / Right       Open package details/actions
   Backspace         Delete character
   Esc               Clear query / quit
   q                 Quit (when query is empty)
 
 Package actions:
+  a  Queue add/remove    Add or remove package from the install/download list
   t  Try it out          Runs: nix-shell -p <package>
   f  Try (flakes)        Runs: nix shell nixpkgs#<package> -c $SHELL
   i  User install        Runs: nix-env -iA nixpkgs.<package>
@@ -964,6 +1172,13 @@ Package actions:
   h  Home Manager        Adds to home.packages in home.nix (root only on this system)
   s  System install      Adds to environment.systemPackages in configuration.nix (root only)
   S  System install + nixos-rebuild switch (root only)
+
+Queue screen (press 'l'):
+  Space  Mark/unmark package
+  a      Mark/unmark all
+  n      Clear marks
+  d/Del  Remove marked (or current) from list
+  Enter  Choose an install/try/download method for marked packages
 
 Notes:
   - System-wide / Home Manager config edits are locked unless running as root/sudo.
