@@ -75,21 +75,39 @@ def nix_search(query: str, limit: int = 200) -> Tuple[List[Package], Optional[st
     # Use nix search nixpkgs --json <query>
     # The query is a regex in nix search; escape for a literal-ish search unless user gave regex.
     # We'll treat it as a plain term and also pass as regex safely.
-    cmd = ["nix", "search", "nixpkgs", "--json", query]
-    rc, out, err = run_cmd(cmd, timeout=120)
+    cmd = ["nix", "search", "nixpkgs", "--json", "--", query]
+    # Cold-cache evaluations (common when running via sudo/root with a separate HOME)
+    # can take a while, so use a generous timeout.
+    rc, out, err = run_cmd(cmd, timeout=300)
     if rc != 0:
         # Sometimes nix search returns nonzero on no results in some versions; handle gracefully.
         if out.strip().startswith("{") and out.strip().endswith("}"):
             pass
         else:
             msg = err.strip() or out.strip() or f"nix search failed (exit {rc})"
-            # trim noisy warnings
-            lines = [l for l in msg.splitlines() if not l.startswith("warning:")]
+            # trim noisy warnings/progress
+            lines = [l for l in msg.splitlines() if not l.lower().startswith("warning:") and not l.startswith("evaluating '")]
             return [], "\n".join(lines[-20:]) if lines else msg
+    # nix search may print progress to stdout in some environments; extract JSON payload.
+    raw = out.strip()
+    if not raw.startswith("{"):
+        # Try to locate the JSON object within the output.
+        start = raw.find("{\n")
+        if start == -1:
+            start = raw.find("{")
+        end = raw.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            raw = raw[start:end+1]
     try:
-        data = json.loads(out) if out.strip() else {}
+        data = json.loads(raw) if raw else {}
     except json.JSONDecodeError as e:
-        return [], f"Failed to parse nix search output: {e}"
+        # Include a small hint from stderr for diagnosis (e.g. timeout).
+        hint = ""
+        if err.strip():
+            err_lines = [l for l in err.splitlines() if not l.lower().startswith("warning:") and not l.startswith("evaluating '")]
+            if err_lines:
+                hint = "\n" + "\n".join(err_lines[-5:])
+        return [], f"Failed to parse nix search output: {e}{hint}"
 
     system = get_system()
     prefix = f"legacyPackages.{system}."
