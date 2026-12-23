@@ -1173,7 +1173,7 @@ Package actions:
   s  System install      Adds to environment.systemPackages in configuration.nix (root only)
   S  System install + nixos-rebuild switch (root only)
 
-Queue screen (press 'l'):
+Queue screen (press 'L' / Ctrl-L, or 'l' when query is empty):
   Space  Mark/unmark package
   a      Mark/unmark all
   n      Clear marks
