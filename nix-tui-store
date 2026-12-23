@@ -358,7 +358,46 @@ def add_package_to_config(attr: str, config_path: str = DEFAULT_CONFIG) -> Tuple
 
 
 def add_package_to_home_config(attr: str, config_path: str = DEFAULT_HOME_CONFIG) -> Tuple[bool, str]:
-    """Add attr to home.packages in home.nix."""
+    """Add attr to home.packages in home.nix. Creates the block if missing."""
+    if not os.path.exists(config_path):
+        return False, f"Config not found: {config_path}"
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except Exception as e:
+        return False, f"Failed to read {config_path}: {e}"
+
+    if package_in_home_config(text, attr):
+        return False, f"'{attr}' already appears to be in {config_path} (no change made)."
+
+    block = find_home_packages_block(text)
+    if not block:
+        # No active home.packages block; insert one before the final closing brace.
+        # This handles the common case where home.nix has a commented-out example.
+        m = list(re.finditer(r'\n\}\s*$', text))
+        if not m:
+            return False, (
+                f"Could not find an active 'home.packages' block or a trailing '}}' in {config_path}.\n"
+                "Please add the package manually."
+            )
+        ins_at = m[-1].start()
+        insert = f"\n  home.packages = with pkgs; [\n    {attr}\n  ];\n"
+        new_text = text[:ins_at] + insert + text[ins_at:]
+        backup_path = config_path + ".nix-tui-store.bak"
+        try:
+            if not os.path.exists(backup_path):
+                with open(backup_path, "w", encoding="utf-8") as f:
+                    f.write(text)
+            with open(config_path, "w", encoding="utf-8") as f:
+                f.write(new_text)
+        except Exception as e:
+            return False, f"Failed to write {config_path}: {e}"
+        return True, (
+            f"Added 'home.packages' block with '{attr}' to {config_path}.\n"
+            f"Backup saved to {backup_path} (first edit only).\n\n"
+            "Run 'home-manager switch' (or 'sudo nixos-rebuild switch' if using the NixOS HM module) to apply."
+        )
+
     return _add_package_to_list_block(
         attr,
         config_path,
@@ -366,7 +405,7 @@ def add_package_to_home_config(attr: str, config_path: str = DEFAULT_HOME_CONFIG
         package_in_home_config,
         (
             f"Could not find an active 'home.packages = [ ... ];' block in {config_path}.\n"
-            "Please add the package manually (note: commented-out examples are ignored)."
+            "Please add the package manually."
         ),
         "\n\nRun 'home-manager switch' (or 'sudo nixos-rebuild switch' if using the NixOS HM module) to apply.",
     )
