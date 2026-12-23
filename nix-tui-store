@@ -28,6 +28,8 @@ from typing import List, Optional, Tuple
 
 APP_NAME = "nix-tui-store"
 DEFAULT_CONFIG = "/etc/nixos/configuration.nix"
+DEFAULT_HOME_CONFIG = "/etc/nixos/home.nix"
+DEFAULT_FLAKE = "/etc/nixos/flake.nix"
 
 
 @dataclass
@@ -65,6 +67,20 @@ def get_system() -> str:
     rc, out, _ = run_cmd(["uname", "-m"], timeout=5)
     arch = out.strip() or "x86_64"
     return f"{arch}-linux"
+
+
+def get_home_config_path() -> str:
+    p = os.environ.get("NIXOS_HOME_CONFIG", DEFAULT_HOME_CONFIG)
+    if os.path.isdir(p):
+        p = os.path.join(p, "home.nix")
+    return p
+
+
+def get_flake_path() -> str:
+    p = os.environ.get("NIXOS_FLAKE", DEFAULT_FLAKE)
+    if os.path.isdir(p):
+        p = os.path.join(p, "flake.nix")
+    return p
 
 
 def nix_search(query: str, limit: int = 200) -> Tuple[List[Package], Optional[str]]:
@@ -160,19 +176,15 @@ def is_root() -> bool:
     return os.geteuid() == 0
 
 
-def find_system_packages_block(text: str) -> Optional[Tuple[int, int, str]]:
+def _find_packages_list_block(text: str, assignment_pattern: str) -> Optional[Tuple[int, int, str]]:
     """
-    Find the environment.systemPackages = [ ... ]; block.
-    Returns (start_index, end_index, indent) for the list contents insertion point,
-    or None if not found.
-    We look for the closing '];' of that assignment.
+    Find a packages list assignment like `environment.systemPackages = [ ... ];`
+    or `home.packages = [ ... ];`.
+    Returns (start_index, end_index_of_close_bracket, matched_prefix) or None.
     """
-    # Match environment.systemPackages = ... [ ... ];
-    # Handle "with pkgs; [" form.
-    m = re.search(r'(environment\.systemPackages\s*=\s*(?:with\s+pkgs;\s*)?\[)', text)
+    m = re.search(assignment_pattern, text)
     if not m:
         return None
-    # Find matching closing ];
     i = m.end()
     depth = 1
     in_str = False
@@ -220,44 +232,62 @@ def find_system_packages_block(text: str) -> Optional[Tuple[int, int, str]]:
         elif ch == ']':
             depth -= 1
             if depth == 0:
-                # i points at ']'
                 return (m.start(), i, m.group(1))
         i += 1
     return None
 
 
-def package_in_config(text: str, attr: str) -> bool:
-    """Rough check whether attr already appears as a package entry."""
-    # Match the attr as a standalone token (not inside a string/comment is hard, but good enough).
-    # We look for the attr on its own line or surrounded by whitespace.
-    name = attr.rsplit(".", 1)[-1] if "." not in attr else attr
-    # Check both full attr and bare name.
-    patterns = [re.escape(attr)]
-    if name != attr:
-        patterns.append(re.escape(name))
-    for pat in patterns:
-        if re.search(r'(?<![\w.\-"])' + pat + r'(?![\w.\-"])', text):
-            # Make sure it's inside the systemPackages block, not elsewhere.
-            pass
-    # More precise: only search inside the block.
-    block = find_system_packages_block(text)
+def find_system_packages_block(text: str) -> Optional[Tuple[int, int, str]]:
+    """Find the environment.systemPackages = [ ... ]; block."""
+    return _find_packages_list_block(
+        text,
+        r'(environment\.systemPackages\s*=\s*(?:with\s+pkgs;\s*)?(?:lib\.mkAfter\s*)?\[)',
+    )
+
+
+def find_home_packages_block(text: str) -> Optional[Tuple[int, int, str]]:
+    """Find the home.packages = [ ... ]; block."""
+    return _find_packages_list_block(
+        text,
+        r'(?m)^(?!\s*#)(\s*home\.packages\s*=\s*(?:with\s+pkgs;\s*)?(?:lib\.mkAfter\s*)?\[)',
+    )
+
+
+def _package_in_block(text: str, attr: str, block_finder) -> bool:
+    block = block_finder(text)
     if not block:
         return False
-    _, end, _ = block
-    m = re.search(r'(environment\.systemPackages\s*=\s*(?:with\s+pkgs;\s*)?\[)', text)
-    if not m:
+    # Re-find the opening to get segment bounds.
+    start, end, _ = block
+    # locate the '[' for this block
+    m = None
+    # We can reuse the finder logic by searching from start
+    # but easier: slice from start to end and find first '['
+    segment_full = text[start:end]
+    lb = segment_full.find('[')
+    if lb == -1:
         return False
-    segment = text[m.end():end]
-    # Check full attr first (for dotted like python3Packages.foo)
-    if re.search(r'(?<![\w.\-"])' + re.escape(attr) + r'(?![\w.\-"])', segment):
-        return True
-    return False
+    segment = segment_full[lb+1:]
+    return re.search(r'(?<![\w.\-"])' + re.escape(attr) + r'(?![\w.\-"])', segment) is not None
 
-def add_package_to_config(attr: str, config_path: str = DEFAULT_CONFIG) -> Tuple[bool, str]:
-    """
-    Add attr to environment.systemPackages in configuration.nix.
-    Returns (success, message).
-    """
+
+def package_in_config(text: str, attr: str) -> bool:
+    """Check whether attr already appears in environment.systemPackages."""
+    return _package_in_block(text, attr, find_system_packages_block)
+
+
+def package_in_home_config(text: str, attr: str) -> bool:
+    """Check whether attr already appears in home.packages."""
+    return _package_in_block(text, attr, find_home_packages_block)
+
+def _add_package_to_list_block(
+    attr: str,
+    config_path: str,
+    block_finder,
+    already_present,
+    not_found_msg: str,
+    success_suffix: str,
+) -> Tuple[bool, str]:
     if not os.path.exists(config_path):
         return False, f"Config not found: {config_path}"
     try:
@@ -266,26 +296,21 @@ def add_package_to_config(attr: str, config_path: str = DEFAULT_CONFIG) -> Tuple
     except Exception as e:
         return False, f"Failed to read {config_path}: {e}"
 
-    if package_in_config(text, attr):
+    if already_present(text, attr):
         return False, f"'{attr}' already appears to be in {config_path} (no change made)."
 
-    block = find_system_packages_block(text)
+    block = block_finder(text)
     if not block:
-        return False, (
-            f"Could not find an 'environment.systemPackages = [ ... ];' block in {config_path}.\n"
-            "Please add the package manually."
-        )
+        return False, not_found_msg
 
-    _, end_idx, _ = block
-    # Determine indentation from the line containing the closing bracket.
+    start_idx, end_idx, _ = block
     line_start = text.rfind('\n', 0, end_idx) + 1
-    closing_line = text[line_start:end_idx]  # content before ']'
-    # Use the indentation of the closing ']' line, plus 2 spaces for items if it looks like items are indented.
-    # Detect existing item indentation.
-    m = re.search(r'(environment\.systemPackages\s*=\s*(?:with\s+pkgs;\s*)?\[)', text)
-    assert m
-    block_body = text[m.end():end_idx]
-    # Find indentation of last non-empty item line
+    closing_line = text[line_start:end_idx]
+
+    segment_full = text[start_idx:end_idx]
+    lb = segment_full.find('[')
+    block_body = segment_full[lb+1:] if lb != -1 else segment_full
+
     item_indent = "    "
     for line in reversed(block_body.splitlines()):
         if line.strip() and not line.strip().startswith('#'):
@@ -294,21 +319,16 @@ def add_package_to_config(attr: str, config_path: str = DEFAULT_CONFIG) -> Tuple
                 item_indent = m2.group(1)
             break
     else:
-        # no items; derive from closing bracket indent
         m2 = re.match(r'^(\s*)', closing_line)
         base = m2.group(1) if m2 else "  "
         item_indent = base + "  "
 
     insert = f"{item_indent}{attr}\n"
-    # If the ']' sits on its own line, insert before that line's leading
-    # whitespace so the closing bracket stays aligned. Otherwise insert
-    # immediately before the ']'.
     if closing_line.strip() == "":
         new_text = text[:line_start] + insert + text[line_start:]
     else:
         new_text = text[:end_idx] + insert + text[end_idx:]
 
-    # Backup then write
     backup_path = config_path + ".nix-tui-store.bak"
     try:
         if not os.path.exists(backup_path):
@@ -319,7 +339,37 @@ def add_package_to_config(attr: str, config_path: str = DEFAULT_CONFIG) -> Tuple
     except Exception as e:
         return False, f"Failed to write {config_path}: {e}"
 
-    return True, f"Added '{attr}' to {config_path}.\nBackup saved to {backup_path} (first edit only).\n\nRun 'sudo nixos-rebuild switch' to apply."
+    return True, f"Added '{attr}' to {config_path}.\nBackup saved to {backup_path} (first edit only).{success_suffix}"
+
+
+def add_package_to_config(attr: str, config_path: str = DEFAULT_CONFIG) -> Tuple[bool, str]:
+    """Add attr to environment.systemPackages in configuration.nix."""
+    return _add_package_to_list_block(
+        attr,
+        config_path,
+        find_system_packages_block,
+        package_in_config,
+        (
+            f"Could not find an 'environment.systemPackages = [ ... ];' block in {config_path}.\n"
+            "Please add the package manually."
+        ),
+        "\n\nRun 'sudo nixos-rebuild switch' to apply.",
+    )
+
+
+def add_package_to_home_config(attr: str, config_path: str = DEFAULT_HOME_CONFIG) -> Tuple[bool, str]:
+    """Add attr to home.packages in home.nix."""
+    return _add_package_to_list_block(
+        attr,
+        config_path,
+        find_home_packages_block,
+        package_in_home_config,
+        (
+            f"Could not find an active 'home.packages = [ ... ];' block in {config_path}.\n"
+            "Please add the package manually (note: commented-out examples are ignored)."
+        ),
+        "\n\nRun 'home-manager switch' (or 'sudo nixos-rebuild switch' if using the NixOS HM module) to apply.",
+    )
 
 
 def rebuild_system() -> Tuple[int, str]:
@@ -328,6 +378,24 @@ def rebuild_system() -> Tuple[int, str]:
     rc, out, err = run_cmd(cmd, timeout=1800)
     combined = (out + ("\n" + err if err else "")).strip()
     return rc, combined
+
+
+def flake_ref_for_attr(attr: str) -> str:
+    # nix run/install shell syntax uses nixpkgs#attr
+    if attr.startswith("nixpkgs#") or attr.startswith("nixpkgs."):
+        a = attr.split("#",1)[-1] if "#" in attr else attr.split(".",1)[1]
+        return f"nixpkgs#{a}"
+    return f"nixpkgs#{attr}"
+
+
+def flake_run_cmd(attr: str) -> List[str]:
+    # Open an interactive shell with the package available (flake-style).
+    shell = os.environ.get("SHELL", "bash")
+    return ["nix", "shell", flake_ref_for_attr(attr), "-c", shell]
+
+
+def flake_profile_install_cmd(attr: str) -> List[str]:
+    return ["nix", "profile", "install", flake_ref_for_attr(attr)]
 
 # ---------------------------- TUI ---------------------------------
 
@@ -576,28 +644,32 @@ class UI:
             lines.extend(desc_lines)
             lines.append("")
             lines.append("Actions:")
-            lines.append("  [t] Try it out (nix-shell -p ...)")
-            lines.append("  [i] Install for current user (nix-env -iA ...)")
+            lines.append("  [t] Try it out (nix-shell -p <package>)")
+            lines.append("  [f] Try with flakes (nix shell nixpkgs#<package>)")
+            lines.append("  [i] Install for current user (nix-env -iA <package>)")
+            lines.append("  [p] Install with flakes profile (nix profile install nixpkgs#<package>)")
             if is_root():
-                lines.append("  [s] Install system-wide (add to configuration.nix)")
+                lines.append("  [h] Install via Home Manager (add to home.packages in home.nix)")
+                lines.append("  [s] Install system-wide (add to environment.systemPackages)")
                 lines.append("  [S] Install system-wide + run nixos-rebuild switch")
             else:
+                lines.append("  [h] Install via Home Manager (LOCKED - run script with sudo)")
                 lines.append("  [s] Install system-wide (LOCKED - run script with sudo)")
             lines.append("  [b] Back")
 
             for i, line in enumerate(lines[: max(0, h - 2)]):
                 attr = 0
-                if line.startswith("Attribute:") or line.startswith("Name:"):
+                if line.startswith("Attribute:") or line.startswith("Name:") or line.startswith("Full attr:"):
                     attr = curses.A_BOLD
                 if "LOCKED" in line:
                     attr = self.color(5)
-                if line.startswith("  [t]") or line.startswith("  [i]") or line.startswith("  [s]") or line.startswith("  [S]"):
+                if line.startswith("  [t]") or line.startswith("  [f]") or line.startswith("  [i]") or line.startswith("  [p]") or line.startswith("  [h]") or line.startswith("  [s]") or line.startswith("  [S]"):
                     attr = self.color(3)
                 if line.startswith("Description:") or line.startswith("Actions:"):
                     attr = self.color(6) | curses.A_BOLD
                 self.safe_add(1 + i, 0, line, attr)
 
-            self.safe_add(h - 1, 0, "Press t/i/s/S/b or q to go back.  (System-wide edits /etc/nixos/configuration.nix)", self.color(6))
+            self.safe_add(h - 1, 0, "t/f try | i/p install (user) | h home-manager | s/S system | b back", self.color(6))
             self.stdscr.refresh()
             ch = self.stdscr.get_wch()
 
@@ -605,8 +677,14 @@ class UI:
                 return
             elif ch in ("t", "T"):
                 self.do_try(pkg)
+            elif ch in ("f", "F"):
+                self.do_try_flake(pkg)
             elif ch in ("i", "I"):
                 self.do_user_install(pkg)
+            elif ch in ("p", "P"):
+                self.do_flake_profile_install(pkg)
+            elif ch in ("h", "H"):
+                self.do_home_manager_install(pkg)
             elif ch == "s":
                 self.do_system_install(pkg, rebuild=False)
             elif ch == "S":
@@ -619,6 +697,14 @@ class UI:
         # nix-shell -p takes attributes from nixpkgs by default; dotted paths work.
         cmd = nix_shell_cmd(shell_attr)
         self.run_external(cmd, title=f"Trying {pkg.attr} in a nix-shell")
+
+    def do_try_flake(self, pkg: Package):
+        cmd = flake_run_cmd(pkg.attr)
+        self.run_external(cmd, title=f"Trying {pkg.attr} with flakes (nix shell)")
+
+    def do_flake_profile_install(self, pkg: Package):
+        cmd = flake_profile_install_cmd(pkg.attr)
+        self.run_external(cmd, title=f"Installing {pkg.attr} with nix profile (flakes)")
 
     def is_nix_env_compatible(self) -> bool:
         # nix-env errors on 'nix profile'-managed profiles. Detect that.
@@ -695,6 +781,39 @@ class UI:
         else:
             lines2 = lines + ["", "To apply now, run:", "  sudo nixos-rebuild switch"]
             self.message_box("System install", lines2, footer="Press any key to go back")
+
+    def do_home_manager_install(self, pkg: Package):
+        if not is_root():
+            self.message_box(
+                "Permission denied",
+                [
+                    "Home Manager config install is locked.",
+                    "",
+                    "This action modifies your home.nix (usually /etc/nixos/home.nix)",
+                    "and on this system that file is root-owned.",
+                    "",
+                    "Re-run with:",
+                    f"  sudo {APP_NAME}",
+                ],
+                footer="Press any key to go back",
+            )
+            return
+
+        config_path = get_home_config_path()
+        ok, msg = add_package_to_home_config(pkg.attr, config_path)
+        lines = msg.splitlines() or [msg]
+        if not ok:
+            self.message_box("Home Manager install", lines, footer="Press any key to go back")
+            return
+
+        # Offer to apply via nixos-rebuild switch (works for NixOS HM module setups like this one).
+        lines2 = lines + [
+            "",
+            "Apply options:",
+            "  - NixOS + HM module (this system): sudo nixos-rebuild switch",
+            "  - standalone HM: home-manager switch",
+        ]
+        self.message_box("Home Manager install", lines2, footer="Press any key to go back")
 
 
 def main_loop(stdscr):
@@ -799,16 +918,21 @@ Keys (search screen):
   q                 Quit (when query is empty)
 
 Package actions:
-  t  Try it out     Runs: nix-shell -p <package>
-  i  User install   Runs: nix-env -iA nixpkgs.<package>
-  s  System install Adds package to /etc/nixos/configuration.nix (root only)
+  t  Try it out          Runs: nix-shell -p <package>
+  f  Try (flakes)        Runs: nix shell nixpkgs#<package> -c $SHELL
+  i  User install        Runs: nix-env -iA nixpkgs.<package>
+  p  Profile install     Runs: nix profile install nixpkgs#<package> (flakes)
+  h  Home Manager        Adds to home.packages in home.nix (root only on this system)
+  s  System install      Adds to environment.systemPackages in configuration.nix (root only)
   S  System install + nixos-rebuild switch (root only)
 
 Notes:
-  - System-wide install is locked unless running as root/sudo.
+  - System-wide / Home Manager config edits are locked unless running as root/sudo.
   - Searches use: nix search nixpkgs --json <query>
   - Config edits target /etc/nixos/configuration.nix by default
     (or $NIXOS_CONFIG if it points to a .nix file).
+  - Home Manager edits target /etc/nixos/home.nix by default
+    (or $NIXOS_HOME_CONFIG if it points to a .nix file).
   - User install uses: nix-env -iA nixpkgs.<package>
     (falls back to `nix profile install nixpkgs#<package>` when the profile
     is not compatible with nix-env).
