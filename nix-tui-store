@@ -20,6 +20,7 @@ import json
 import os
 import pwd
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -254,9 +255,27 @@ def nix_profile_install_cmd(attr: str) -> List[str]:
     return ["nix", "profile", "install", f"nixpkgs#{attr}"]
 
 
-def nix_shell_cmd(attr: str) -> List[str]:
-    # User-requested form: nix-shell -p <package>
-    return ["nix-shell", "-p", attr]
+def user_shell() -> str:
+    """Return the user's interactive shell, preferring $SHELL when executable."""
+    shell = os.environ.get("SHELL", "")
+    if shell and os.path.isfile(shell) and os.access(shell, os.X_OK):
+        return shell
+    try:
+        pw = pwd.getpwuid(os.getuid())
+        if pw.pw_shell and os.path.isfile(pw.pw_shell) and os.access(pw.pw_shell, os.X_OK):
+            return pw.pw_shell
+    except KeyError:
+        pass
+    return shutil.which("sh") or "/bin/sh"
+
+
+def nix_shell_cmd(attrs: str) -> List[str]:
+    # User-requested form: nix-shell -p <package>, plus --run to keep the
+    # nix-shell PATH intact when launching an interactive shell. On NixOS with
+    # fish as $SHELL, plain `nix-shell -p <pkg>` can exec fish with the original
+    # environment, dropping the package's bin directory from PATH. Running the
+    # interactive shell from inside --run preserves the nix-shell environment.
+    return ["nix-shell", "-p", attrs, "--run", f"exec {shlex.quote(user_shell())} -i"]
 
 
 def is_root() -> bool:
@@ -516,8 +535,7 @@ def flake_ref_for_attr(attr: str) -> str:
 
 def flake_run_cmd(attr: str) -> List[str]:
     # Open an interactive shell with the package available (flake-style).
-    shell = os.environ.get("SHELL", "bash")
-    return ["nix", "shell", flake_ref_for_attr(attr), "-c", shell]
+    return ["nix", "shell", flake_ref_for_attr(attr), "-c", user_shell()]
 
 
 def flake_profile_install_cmd(attr: str) -> List[str]:
@@ -987,11 +1005,11 @@ class UI:
             self.run_external(cmd, title=f"Downloading/building {len(targets)} package(s) (no install)")
             return
         if action == "try_nix_shell":
-            cmd = ["nix-shell", "-p"] + [p.attr for p in targets]
+            cmd = nix_shell_cmd(" ".join(p.attr for p in targets))
             self.run_external(cmd, title=f"Trying {len(targets)} package(s) in nix-shell")
             return
         if action == "try_flakes":
-            shell = os.environ.get("SHELL", "bash")
+            shell = user_shell()
             cmd = ["nix", "shell"] + [flake_ref_for_attr(p.attr) for p in targets] + ["-c", shell]
             self.run_external(cmd, title=f"Trying {len(targets)} package(s) with nix shell (flakes)")
             return
@@ -1321,7 +1339,7 @@ Keys (search screen):
 
 Package actions:
   a  Queue add/remove    Add or remove package from the install/download list
-  t  Try it out          Runs: nix-shell -p <package>
+  t  Try it out          Runs: nix-shell -p <package> --run 'exec $SHELL -i'
   f  Try (flakes)        Runs: nix shell nixpkgs#<package> -c $SHELL
   i  User install        Runs: nix-env -iA nixpkgs.<package>
   p  Profile install     Runs: nix profile install nixpkgs#<package> (flakes)

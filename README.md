@@ -10,7 +10,7 @@ Built as a single Python script (standard library only, uses `curses`) so it run
 - View package attribute, name, version, and description
 - **Queue / "download later" list**: add multiple packages to a saved list, remove them later, then select which ones to install/try using the built-in install methods
 - Multiple install / try actions per package:
-  - **Try it out (nix-shell)**: `nix-shell -p <package>`
+  - **Try it out (nix-shell)**: `nix-shell -p <package> --run 'exec "$SHELL" -i'` (keeps the package's `bin` on `PATH` in the interactive shell)
   - **Try it out (flakes)**: `nix shell nixpkgs#<package> -c $SHELL`
   - **Single-user install (nix-env)**: `nix-env -iA nixpkgs.<package>`
     - Falls back to `nix profile install nixpkgs#<package>` if your profile is not compatible with `nix-env`
@@ -74,7 +74,7 @@ sudo nix-tui-store
 
 **Package details**
 - `a` / `Space`: add/remove package from the queue
-- `t`: try in a temporary shell (`nix-shell -p <package>`)
+- `t`: try in a temporary shell (`nix-shell -p <package> --run 'exec "$SHELL" -i'`)
 - `f`: try with flakes (`nix shell nixpkgs#<package> -c $SHELL`)
 - `i`: install for current user (`nix-env -iA nixpkgs.<package>`)
 - `p`: install with flakes profile (`nix profile install nixpkgs#<package>`)
